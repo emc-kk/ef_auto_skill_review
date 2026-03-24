@@ -1,0 +1,213 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: SE Market Value Assessment System
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 60
+    MemorySize: 256
+    Environment:
+      Variables:
+        ASSESSMENTS_TABLE: !Ref AssessmentsTable
+        MARKET_RATES_TABLE: !Ref MarketRatesTable
+        SKILL_TAXONOMY_TABLE: !Ref SkillTaxonomyTable
+        UPLOAD_BUCKET: !Sub se-market-value-uploads-${Stage}-${AWS::AccountId}
+        ANTHROPIC_API_KEY_SSM_NAME: '/se-market-value/anthropic-api-key'
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+
+Resources:
+  # ============================================
+  # API Gateway
+  # ============================================
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Stage
+      Cors:
+        AllowMethods: "'GET,POST,PUT,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization'"
+        AllowOrigin: "'*'"
+
+  # ============================================
+  # Lambda Functions
+  # ============================================
+  ApiHandler:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub se-market-value-api-${Stage}
+      Handler: handlers/api_handler.lambda_handler
+      CodeUri: backend/
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AssessmentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MarketRatesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SkillTaxonomyTable
+        - S3CrudPolicy:
+            BucketName: !Sub se-market-value-uploads-${Stage}-${AWS::AccountId}
+        - SSMParameterReadPolicy:
+            ParameterName: se-market-value/anthropic-api-key
+      Events:
+        Upload:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /upload
+            Method: POST
+        Assess:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /assess
+            Method: POST
+        GetAssessment:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /assess/{id}
+            Method: GET
+        GetRates:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /rates
+            Method: GET
+        PutRates:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /rates
+            Method: PUT
+        ListAssessments:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ApiGateway
+            Path: /assessments
+            Method: GET
+
+  ParseSkillHandler:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub se-market-value-parse-${Stage}
+      Handler: handlers/parse_handler.lambda_handler
+      CodeUri: backend/
+      Timeout: 120
+      MemorySize: 512
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AssessmentsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref MarketRatesTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SkillTaxonomyTable
+        - S3ReadPolicy:
+            BucketName: !Sub se-market-value-uploads-${Stage}-${AWS::AccountId}
+        - SSMParameterReadPolicy:
+            ParameterName: se-market-value/anthropic-api-key
+      Events:
+        S3Upload:
+          Type: S3
+          Properties:
+            Bucket: !Ref UploadBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  # ============================================
+  # S3 Bucket
+  # ============================================
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub se-market-value-uploads-${Stage}-${AWS::AccountId}
+      LifecycleConfiguration:
+        Rules:
+          - Id: AutoDelete
+            Status: Enabled
+            ExpirationInDays: 7
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [PUT]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+
+  # ============================================
+  # DynamoDB Tables
+  # ============================================
+  AssessmentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub se-market-value-assessments-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI-CreatedAt
+          KeySchema:
+            - AttributeName: SK
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  MarketRatesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub se-market-value-rates-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  SkillTaxonomyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub se-market-value-taxonomy-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Stage}
+  UploadBucketName:
+    Value: !Ref UploadBucket
